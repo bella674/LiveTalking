@@ -20,6 +20,7 @@ from flask import Flask, render_template,send_from_directory,request, jsonify
 from flask_sockets import Sockets
 import base64
 import json
+import os
 #import gevent
 #from gevent import pywsgi
 #from geventwebsocket.handler import WebSocketHandler
@@ -46,6 +47,7 @@ import torch
 from typing import Dict
 from logger import logger
 import gc
+import azure.cognitiveservices.speech as speechsdk
 
 
 app = Flask(__name__)
@@ -108,14 +110,27 @@ async def offer(request):
     @pc.on("connectionstatechange")
     async def on_connectionstatechange():
         logger.info("Connection state is %s" % pc.connectionState)
+        if pc.connectionState == "connected":
+            if sessionid in nerfreals and nerfreals[sessionid]:
+                nerfreals[sessionid].start_recording()
         if pc.connectionState == "failed":
+            if sessionid in nerfreals and nerfreals[sessionid]:
+                asyncio.get_event_loop().run_in_executor(None, nerfreals[sessionid].stop_recording)
             await pc.close()
             pcs.discard(pc)
-            del nerfreals[sessionid]
+            if sessionid in nerfreals: del nerfreals[sessionid]
         if pc.connectionState == "closed":
+            if sessionid in nerfreals and nerfreals[sessionid]:
+                asyncio.get_event_loop().run_in_executor(None, nerfreals[sessionid].stop_recording)
             pcs.discard(pc)
-            del nerfreals[sessionid]
+            if sessionid in nerfreals: del nerfreals[sessionid]
             # gc.collect()
+
+    @pc.on("track")
+    def on_track(track):
+        if track.kind == "audio":
+            logger.info(f"Direct WebRTC audio track received for session {sessionid}")
+            asyncio.create_task(asr_process_track(track, nerfreals[sessionid]))
 
     player = HumanPlayer(nerfreals[sessionid])
     audio_sender = pc.addTrack(player.audio)
@@ -238,6 +253,43 @@ async def set_audiotype(request):
             ),
         )
 
+async def playback_record(request):
+    try:
+        params = await request.json()
+        sessionid = params.get('sessionid', 0)
+        
+        filename = f"input_record_{sessionid}.wav"
+        if os.path.exists(filename):
+            if os.path.getsize(filename) <= 44:
+                code = -1
+                msg = "錄音檔為空或只有標頭 (沒有接收到麥克風聲音，請務必確認前端網頁已經將 audio: true 加入 WebRTC 推流)"
+            else:
+                with open(filename, "rb") as f:
+                    filebytes = f.read()
+                if sessionid in nerfreals and nerfreals[sessionid]:
+                    # Playback the audio seamlessly
+                    nerfreals[sessionid].put_audio_file(filebytes)
+                code = 0
+                msg = "ok"
+        else:
+            code = -1
+            msg = "file not found"
+
+        return web.Response(
+            content_type="application/json",
+            text=json.dumps(
+                {"code": code, "msg": msg}, ensure_ascii=False
+            ),
+        )
+    except Exception as e:
+        logger.exception('exception:')
+        return web.Response(
+            content_type="application/json",
+            text=json.dumps(
+                {"code": -1, "msg": str(e)}, ensure_ascii=False
+            ),
+        )
+
 async def record(request):
     try:
         params = await request.json()
@@ -299,8 +351,14 @@ async def run(push_url,sessionid):
     @pc.on("connectionstatechange")
     async def on_connectionstatechange():
         logger.info("Connection state is %s" % pc.connectionState)
-        if pc.connectionState == "failed":
-            await pc.close()
+        if pc.connectionState == "connected":
+            if sessionid in nerfreals and nerfreals[sessionid]:
+                nerfreals[sessionid].start_recording()
+        if pc.connectionState == "failed" or pc.connectionState == "closed":
+            if sessionid in nerfreals and nerfreals[sessionid]:
+                asyncio.get_event_loop().run_in_executor(None, nerfreals[sessionid].stop_recording)
+            if pc.connectionState == "failed":
+                await pc.close()
             pcs.discard(pc)
 
     player = HumanPlayer(nerfreals[sessionid])
@@ -310,6 +368,296 @@ async def run(push_url,sessionid):
     await pc.setLocalDescription(await pc.createOffer())
     answer = await post(push_url,pc.localDescription.sdp)
     await pc.setRemoteDescription(RTCSessionDescription(sdp=answer,type='answer'))
+
+async def start_janus_push(janus_url, room_id, sessionid):
+    import uuid
+    import aiohttp
+    from aiortc import RTCPeerConnection, RTCSessionDescription
+    from aiortc.rtcrtpsender import RTCRtpSender
+    
+    # Initialize NeRF component
+    nerfreal = await asyncio.get_event_loop().run_in_executor(None, build_nerfreal, sessionid)
+    nerfreals[sessionid] = nerfreal
+
+    # Create WebRTC PeerConnection
+    pc = RTCPeerConnection()
+    pcs.add(pc)
+
+    @pc.on("connectionstatechange")
+    async def on_connectionstatechange():
+        logger.info("Janus Connection state is %s" % pc.connectionState)
+        if pc.connectionState == "connected":
+            if sessionid in nerfreals and nerfreals[sessionid]:
+                nerfreals[sessionid].start_recording()
+        if pc.connectionState == "failed" or pc.connectionState == "closed":
+            if sessionid in nerfreals and nerfreals[sessionid]:
+                asyncio.get_event_loop().run_in_executor(None, nerfreals[sessionid].stop_recording)
+            if pc.connectionState == "failed":
+                await pc.close()
+            pcs.discard(pc)
+
+    player = HumanPlayer(nerfreals[sessionid])
+    pc.addTrack(player.audio)
+    pc.addTrack(player.video)
+
+    # Set codec preferences
+    capabilities = RTCRtpSender.getCapabilities("video")
+    preferences = list(filter(lambda x: x.name == "H264", capabilities.codecs))
+    preferences += list(filter(lambda x: x.name == "VP8", capabilities.codecs))
+    preferences += list(filter(lambda x: x.name == "rtx", capabilities.codecs))
+    transceivers = pc.getTransceivers()
+    for transceiver in transceivers:
+        if transceiver.kind == "video":
+            transceiver.setCodecPreferences(preferences)
+
+    async with aiohttp.ClientSession() as session:
+        # 1. Create Session
+        logger.info(f"Creating Janus session at {janus_url}")
+        async with session.post(janus_url, json={"janus": "create", "transaction": str(uuid.uuid4())}) as resp:
+            data = await resp.json()
+            session_id = data["data"]["id"]
+            logger.info(f"Janus session created: {session_id}")
+
+        # 2. Attach Plugin
+        plugin_url = f"{janus_url}/{session_id}"
+        logger.info("Attaching to janus.plugin.videoroom")
+        async with session.post(plugin_url, json={"janus": "attach", "plugin": "janus.plugin.videoroom", "transaction": str(uuid.uuid4())}) as resp:
+            data = await resp.json()
+            handle_id = data["data"]["id"]
+            logger.info(f"Janus handle attached: {handle_id}")
+
+        # 3. Join Room
+        handle_url = f"{plugin_url}/{handle_id}"
+        logger.info(f"Joining room {room_id}")
+        join_payload = {
+            "janus": "message",
+            "transaction": str(uuid.uuid4()),
+            "body": {
+                "request": "join",
+                "ptype": "publisher",
+                "room": room_id,
+                "display": "LiveTalking"
+            }
+        }
+        async with session.post(handle_url, json=join_payload) as resp:
+            await resp.json()
+
+        # 4. Create and Send Offer
+        offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+        logger.info("Janus offer created and set as local description")
+        
+        publish_payload = {
+            "janus": "message",
+            "transaction": str(uuid.uuid4()),
+            "body": {
+                "request": "publish",
+                "video": True,
+                "audio": True
+            },
+            "jsep": {
+                "sdp": pc.localDescription.sdp,
+                "type": pc.localDescription.type
+            }
+        }
+        async with session.post(handle_url, json=publish_payload) as resp:
+            data = await resp.json()
+            if "jsep" in data:
+                logger.info("Received jsep answer synchronously from Janus")
+                await pc.setRemoteDescription(RTCSessionDescription(sdp=data["jsep"]["sdp"], type=data["jsep"]["type"]))
+            elif data.get("janus") == "ack":
+                logger.info("Received ack from Janus, monitoring for jsep and room events...")
+            else:
+                logger.error(f"Unexpected response from Janus: {data}")
+                return
+
+        # Maintain session and handle events until finished
+        await janus_event_handler(session, janus_url, session_id, handle_id, pc, room_id, nerfreal)
+
+async def janus_event_handler(session, janus_url, session_id, pub_handle_id, pub_pc, room_id, nerfreal):
+    import uuid
+    from aiortc import RTCSessionDescription
+    
+    subscribed_feeds = set()
+    
+    # Map handle_id to (pc, type)
+    handle_map = {pub_handle_id: (pub_pc, "publisher")}
+    
+    while True:
+        try:
+            async with session.get(janus_url + "/" + str(session_id), params={"maxev": 1, "longpoll": "true"}) as resp:
+                if resp.status != 200:
+                    await asyncio.sleep(1)
+                    continue
+                
+                events = await resp.json()
+                if not isinstance(events, list):
+                    events = [events]
+                
+                for event in events:
+                    sender = event.get("sender")
+                    
+                    # Handle JSEP (Answer for publisher or Offer for subscriber)
+                    if "jsep" in event and sender in handle_map:
+                        pc, handle_type = handle_map[sender]
+                        jsep = event["jsep"]
+                        if handle_type == "publisher":
+                            if pc.remoteDescription is None:
+                                logger.info(f"Received JSEP answer for publisher handle {sender}")
+                                await pc.setRemoteDescription(RTCSessionDescription(sdp=jsep["sdp"], type=jsep["type"]))
+                            else:
+                                logger.debug(f"JSEP answer already set for publisher handle {sender}")
+                        # Note: Subscriber offers are handled inside janus_subscribe for now 
+                        # to keep it simple, but we could migrate it here.
+                    
+                    if event.get("janus") == "event":
+                        plugindata = event.get("plugindata", {})
+                        data = plugindata.get("data", {})
+                        
+                        # Handle new publishers joining
+                        publishers = data.get("publishers", [])
+                        for pub in publishers:
+                            feed_id = pub.get("id")
+                            if feed_id and feed_id not in subscribed_feeds:
+                                logger.info(f"New publisher detected: {feed_id}, subscribing...")
+                                subscribed_feeds.add(feed_id)
+                                asyncio.create_task(janus_subscribe(session, janus_url, session_id, room_id, feed_id, nerfreal, handle_map))
+                        
+                        # Handle list of publishers after joining
+                        if data.get("videoroom") == "joined":
+                            publishers = data.get("publishers", [])
+                            for pub in publishers:
+                                feed_id = pub.get("id")
+                                if feed_id and feed_id not in subscribed_feeds:
+                                    logger.info(f"Existing publisher detected: {feed_id}, subscribing...")
+                                    subscribed_feeds.add(feed_id)
+                                    asyncio.create_task(janus_subscribe(session, janus_url, session_id, room_id, feed_id, nerfreal, handle_map))
+
+        except Exception as e:
+            logger.error(f"Error in Janus event handler: {e}")
+            await asyncio.sleep(1)
+
+async def janus_subscribe(session, janus_url, session_id, room_id, feed_id, nerfreal, handle_map):
+    import uuid
+    from aiortc import RTCPeerConnection, RTCSessionDescription
+    
+    # 1. Attach Plugin for Subscriber
+    plugin_url = f"{janus_url}/{session_id}"
+    async with session.post(plugin_url, json={"janus": "attach", "plugin": "janus.plugin.videoroom", "transaction": str(uuid.uuid4())}) as resp:
+        data = await resp.json()
+        handle_id = data["data"]["id"]
+    
+    handle_url = f"{plugin_url}/{handle_id}"
+    handle_map[handle_id] = (None, "subscriber") # Temporary entry
+    
+    # 2. Join as Subscriber
+    subscribe_payload = {
+        "janus": "message",
+        "transaction": str(uuid.uuid4()),
+        "body": {
+            "request": "join",
+            "ptype": "subscriber",
+            "room": room_id,
+            "feed": feed_id
+        }
+    }
+    
+    pc = RTCPeerConnection()
+    pcs.add(pc)
+    handle_map[handle_id] = (pc, "subscriber")
+    
+    @pc.on("track")
+    def on_track(track):
+        if track.kind == "audio":
+            logger.info(f"Subscribed audio track received from feed {feed_id}")
+            asyncio.create_task(asr_process_track(track, nerfreal))
+
+    async with session.post(handle_url, json=subscribe_payload) as resp:
+        await resp.json()
+        # Janus will send an offer via an event handled by janus_event_handler? 
+        # Actually, let's keep the wait loop here for now but check handle_map.
+    
+    # Wait for the offer event (this part is tricky if multiple subscriptions happen)
+    # A cleaner way is to have janus_event_handler process it.
+    # But for now, we'll keep it simple.
+    
+    # Wait for the offer event
+    while True:
+        async with session.get(janus_url + "/" + str(session_id), params={"maxev": 1, "longpoll": "true"}) as resp:
+            ev_data = await resp.json()
+            if isinstance(ev_data, list): ev_data = ev_data[0]
+            
+            if ev_data.get("sender") == handle_id and "jsep" in ev_data:
+                offer = ev_data["jsep"]
+                await pc.setRemoteDescription(RTCSessionDescription(sdp=offer["sdp"], type=offer["type"]))
+                answer = await pc.createAnswer()
+                await pc.setLocalDescription(answer)
+                
+                start_payload = {
+                    "janus": "message",
+                    "transaction": str(uuid.uuid4()),
+                    "body": { "request": "start", "room": room_id },
+                    "jsep": { "sdp": pc.localDescription.sdp, "type": pc.localDescription.type }
+                }
+                async with session.post(handle_url, json=start_payload) as resp:
+                    await resp.json()
+                break
+            await asyncio.sleep(0.1)
+
+async def asr_process_track(track, nerfreal):
+    # This is where we integrate ASR
+    # For now, we'll try to use Azure if configured, otherwise log a warning
+    speech_key = os.getenv("AZURE_SPEECH_KEY")
+    speech_region = os.getenv("AZURE_SPEECH_REGION")
+    
+    recognizer = None
+    if not speech_key or not speech_region:
+        logger.warning("Azure Speech credentials not found. Dialogue mode disabled. Audio will only be recorded.")
+    else:
+        try:
+            import azure.cognitiveservices.speech as speechsdk
+            
+            speech_config = speechsdk.SpeechConfig(subscription=speech_key, region=speech_region)
+            speech_config.speech_recognition_language="zh-CN"
+            
+            # Audio stream from WebRTC to Azure
+            # Azure expects PCM 16-bit 16kHz mono
+            stream = speechsdk.audio.PushAudioInputStream()
+            audio_config = speechsdk.audio.AudioConfig(stream=stream)
+            recognizer = speechsdk.SpeechRecognizer(speech_config=speech_config, audio_config=audio_config)
+            
+            def recognized_cb(evt):
+                text = evt.result.text
+                if text:
+                    logger.info(f"ASR Recognized: {text}")
+                    # Call LLM loop via existing human endpoint logic
+                    asyncio.run_coroutine_threadsafe(
+                        asyncio.get_event_loop().run_in_executor(None, llm_response, text, nerfreal),
+                        asyncio.get_event_loop()
+                    )
+
+            recognizer.recognized.connect(recognized_cb)
+            recognizer.start_continuous_recognition_async()
+        except Exception as e:
+            logger.error(f"Failed to initialize Azure ASR: {e}")
+
+    try:
+        from aiortc.contrib.media import AudioResampler
+        resampler = AudioResampler(format="s16", layout="mono", rate=16000)
+        
+        while True:
+            frame = await track.recv()
+            resampled_frames = resampler.resample(frame)
+            for f in resampled_frames:
+                data_ndarray = f.to_ndarray()
+                data = data_ndarray.tobytes()
+                if recognizer is not None:
+                    stream.write(data)
+                # Ensure input audio is recorded and processed by internal ASR if needed
+                nerfreal.put_audio_frame(data_ndarray)
+            
+    except Exception as e:
+        logger.error(f"ASR processing error: {e}")
 ##########################################
 # os.environ['MKL_SERVICE_FORCE_INTEL'] = '1'
 # os.environ['MULTIPROCESSING_METHOD'] = 'forkserver'                                                    
@@ -349,6 +697,8 @@ if __name__ == '__main__':
     parser.add_argument('--max_session', type=int, default=1)  #multi session count
     parser.add_argument('--listenport', type=int, default=8010, help="web listen port")
 
+    parser.add_argument('--janus_url', type=str, default=None, help="Janus WebRTC Gateway URL")
+    parser.add_argument('--room_id', type=int, default=None, help="Janus Room ID")
     opt = parser.parse_args()
     #app.config.from_object(opt)
     #print(app.config)
@@ -401,6 +751,7 @@ if __name__ == '__main__':
     appasync.router.add_post("/record", record)
     appasync.router.add_post("/interrupt_talk", interrupt_talk)
     appasync.router.add_post("/is_speaking", is_speaking)
+    appasync.router.add_post("/playback_record", playback_record)
     appasync.router.add_static('/',path='web')
 
     # Configure default CORS settings.
@@ -434,6 +785,8 @@ if __name__ == '__main__':
                 if k!=0:
                     push_url = opt.push_url+str(k)
                 loop.run_until_complete(run(push_url,k))
+        if opt.janus_url and opt.room_id:
+            loop.create_task(start_janus_push(opt.janus_url, opt.room_id, 0))
         loop.run_forever()    
     #Thread(target=run_server, args=(web.AppRunner(appasync),)).start()
     run_server(web.AppRunner(appasync))

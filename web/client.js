@@ -1,8 +1,6 @@
 var pc = null;
 
 function negotiate() {
-    pc.addTransceiver('video', { direction: 'recvonly' });
-    pc.addTransceiver('audio', { direction: 'recvonly' });
     return pc.createOffer().then((offer) => {
         return pc.setLocalDescription(offer);
     }).then(() => {
@@ -63,8 +61,23 @@ function start() {
     });
 
     document.getElementById('start').style.display = 'none';
-    negotiate();
-    document.getElementById('stop').style.display = 'inline-block';
+
+    // Request microphone access and add track to PeerConnection (sendrecv)
+    navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then((stream) => {
+        stream.getAudioTracks().forEach((track) => {
+            pc.addTrack(track, stream);
+        });
+        // video stays recvonly
+        pc.addTransceiver('video', { direction: 'recvonly' });
+        negotiate();
+        document.getElementById('stop').style.display = 'inline-block';
+    }).catch((err) => {
+        console.warn('Microphone not available, falling back to recvonly audio:', err);
+        pc.addTransceiver('video', { direction: 'recvonly' });
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+        negotiate();
+        document.getElementById('stop').style.display = 'inline-block';
+    });
 }
 
 function stop() {

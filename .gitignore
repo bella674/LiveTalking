@@ -19,3 +19,14 @@ workspace/log_ngp.txt
 models/
 *.log
 dist
+
+# Temporary and local files
+venv/
+input_record_*.wav
+temp*
+results/
+asr/
+*.aac
+*.mp4
+!/web/*.mp4
+!/data/avatars/**/*.mp4

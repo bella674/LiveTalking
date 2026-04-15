@@ -32,7 +32,7 @@
 <button id="stop" style="display: none" onclick="stop()">Stop</button>
 <button class="btn btn-primary" id="btn_start_record">Start Recording</button>
 <button class="btn btn-primary" id="btn_stop_record" disabled>Stop Recording</button>
-<!-- <button class="btn btn-primary" id="btn_download">Download Video</button> -->
+<button class="btn btn-primary" id="btn_playback_record">▶ Playback (Avatar Echo)</button>
 <input type="hidden" id="sessionid" value="0">
 <form class="form-inline" id="echo-form">
     <div class="form-group">
@@ -142,6 +142,29 @@
                 // $('#btn_download').prop('disabled', false);
             } else {
                 console.error('Failed to stop recording.');
+            }
+        }).catch(function(error) {
+            console.error('Error:', error);
+        });
+    });
+
+    $('#btn_playback_record').click(function() {
+        console.log('Requesting Avatar playback...');
+        fetch('/playback_record', {
+            body: JSON.stringify({
+                sessionid: parseInt(document.getElementById('sessionid').value),
+            }),
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            method: 'POST'
+        }).then(function(response) {
+            return response.json();
+        }).then(function(data) {
+            if (data.code === 0) {
+                console.log('Playback started!');
+            } else {
+                alert('Playback failed: ' + data.msg);
             }
         }).catch(function(error) {
             console.error('Error:', error);

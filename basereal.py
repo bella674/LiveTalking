@@ -98,6 +98,7 @@ class BaseReal:
         self.recording = False
         self._record_video_pipe = None
         self._record_audio_pipe = None
+        self._record_input_audio_pipe = None
         self.width = self.height = 0
 
         self.curr_state=0
@@ -112,6 +113,12 @@ class BaseReal:
         self.tts.put_msg_txt(msg,datainfo)
     
     def put_audio_frame(self,audio_chunk,datainfo:dict={}): #16khz 20ms pcm
+        if self.recording and self._record_input_audio_pipe:
+            if audio_chunk.dtype != np.int16:
+                chunk = (audio_chunk * 32767).astype(np.int16)
+            else:
+                chunk = audio_chunk
+            self._record_input_audio_pipe.stdin.write(chunk.tobytes())
         self.asr.put_audio_frame(audio_chunk,datainfo)
 
     def put_audio_file(self,filebyte,datainfo:dict={}): 
@@ -173,19 +180,7 @@ class BaseReal:
         if self.recording:
             return
 
-        command = ['ffmpeg',
-                    '-y', '-an',
-                    '-f', 'rawvideo',
-                    '-vcodec','rawvideo',
-                    '-pix_fmt', 'bgr24', #像素格式
-                    '-s', "{}x{}".format(self.width, self.height),
-                    '-r', str(25),
-                    '-i', '-',
-                    '-pix_fmt', 'yuv420p', 
-                    '-vcodec', "h264",
-                    #'-f' , 'flv',                  
-                    f'temp{self.opt.sessionid}.mp4']
-        self._record_video_pipe = subprocess.Popen(command, shell=False, stdin=subprocess.PIPE)
+        # _record_video_pipe is loaded lazily in record_video_data
 
         acommand = ['ffmpeg',
                     '-y', '-vn',
@@ -198,6 +193,16 @@ class BaseReal:
                     #'-f' , 'wav',                  
                     f'temp{self.opt.sessionid}.aac']
         self._record_audio_pipe = subprocess.Popen(acommand, shell=False, stdin=subprocess.PIPE)
+
+        icommand = ['ffmpeg',
+                    '-y', '-vn',
+                    '-f', 's16le',
+                    '-ac', '1',
+                    '-ar', '16000',
+                    '-i', '-',
+                    '-acodec', 'pcm_s16le',
+                    f'input_record_{self.opt.sessionid}.wav']
+        self._record_input_audio_pipe = subprocess.Popen(icommand, shell=False, stdin=subprocess.PIPE)
 
         self.recording = True
         # self.recordq_video.queue.clear()
@@ -212,6 +217,19 @@ class BaseReal:
             print("image.shape:",image.shape)
             self.height,self.width,_ = image.shape
         if self.recording:
+            if self._record_video_pipe is None:
+                command = ['ffmpeg',
+                            '-y', '-an',
+                            '-f', 'rawvideo',
+                            '-vcodec','rawvideo',
+                            '-pix_fmt', 'bgr24',
+                            '-s', "{}x{}".format(self.width, self.height),
+                            '-r', str(25),
+                            '-i', '-',
+                            '-pix_fmt', 'yuv420p', 
+                            '-vcodec', "h264",
+                            f'temp{self.opt.sessionid}.mp4']
+                self._record_video_pipe = subprocess.Popen(command, shell=False, stdin=subprocess.PIPE)
             self._record_video_pipe.stdin.write(image.tostring())
 
     def record_audio_data(self,frame):
@@ -263,13 +281,20 @@ class BaseReal:
         if not self.recording:
             return
         self.recording = False 
-        self._record_video_pipe.stdin.close()  #wait() 
-        self._record_video_pipe.wait()
-        self._record_audio_pipe.stdin.close()
-        self._record_audio_pipe.wait()
-        cmd_combine_audio = f"ffmpeg -y -i temp{self.opt.sessionid}.aac -i temp{self.opt.sessionid}.mp4 -c:v copy -c:a copy data/record.mp4"
-        os.system(cmd_combine_audio) 
-        #os.remove(output_path)
+        if self._record_video_pipe is not None:
+            self._record_video_pipe.stdin.close()  #wait() 
+            self._record_video_pipe.wait()
+        if self._record_audio_pipe is not None:
+            self._record_audio_pipe.stdin.close()
+            self._record_audio_pipe.wait()
+        if self._record_input_audio_pipe is not None:
+            self._record_input_audio_pipe.stdin.close()
+            self._record_input_audio_pipe.wait()
+        
+        # safely combine if video exist
+        if self._record_video_pipe is not None:
+            cmd_combine_audio = f"ffmpeg -y -i temp{self.opt.sessionid}.aac -i temp{self.opt.sessionid}.mp4 -c:v copy -c:a copy data/record_{self.opt.sessionid}.mp4"
+            os.system(cmd_combine_audio) 
 
     def mirror_index(self,size, index):
         #size = len(self.coord_list_cycle)
